@@ -1,0 +1,80 @@
+name: Build Android APK
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Setup Java 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "21"
+
+      - name: Install Python dependencies
+        run: pip install cryptography
+
+      - name: Prepare Keystore
+        env:
+          SECRET_PASS: ${{ secrets.IMPOSTOR_KS_PASS }}
+        run: |
+          if [ -n "$SECRET_PASS" ] && [ -f "keystore/impostor.p12" ]; then
+            echo "IMPOSTOR_KS_PASS=$SECRET_PASS" >> "$GITHUB_ENV"
+          else
+            mkdir -p keystore
+            PASS="ci-temp-pass-1234"
+            keytool -genkeypair -v -keystore keystore/impostor.p12 -storetype PKCS12 \
+              -keyalg RSA -keysize 2048 -validity 10000 -alias impostor \
+              -storepass "$PASS" -keypass "$PASS" -dname "CN=Impostor, OU=Dev, O=Impostor, L=BR, S=BR, C=BR"
+            echo "IMPOSTOR_KS_PASS=$PASS" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build HTML and APK
+        run: |
+          python tools/build_html.py
+          python tools/build_apk.py
+          ls -lh dist/*.apk
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: impostor-apk
+          path: dist/*.apk
+          retention-days: 30
+
+      - name: Determine release tag
+        id: release_meta
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            PKG_VER=$(python -c "import json; print(json.load(open('version.json'))['name'])")
+            echo "tag=v${PKG_VER}-build.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.release_meta.outputs.tag }}
+          name: "Impostor ${{ steps.release_meta.outputs.tag }}"
+          files: dist/*.apk
+          generate_release_notes: true
